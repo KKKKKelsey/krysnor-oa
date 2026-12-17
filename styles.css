@@ -234,7 +234,8 @@ table.grid tbody tr:hover td { background: var(--navy-soft); }
 @media (max-width: 760px) {
   .cal-week { grid-template-columns: 1fr; }
   .cal-col { border-right: 0; border-bottom: 1px solid var(--line); min-height: 0; }
-  .cal-col.empty-day { display: none; }
+  .cal-col.empty-day .cal-head { opacity: .7; }
+  .cal-col.empty-day .cal-body::after { content: 'Nothing scheduled'; color: var(--ink-2); font-size: 12.5px; padding: 0 12px 8px; display: block; }
   .cal-head { display: flex; align-items: center; gap: 8px; text-align: left; }
   .cal-cell { min-height: 64px; }
   .cal-cell .ev { font-size: 0; height: 6px; padding: 0; border-radius: 3px; }
