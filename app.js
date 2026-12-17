@@ -1191,8 +1191,8 @@
     const row = (i, isInv) => {
       const subj = (CO().name ? CO().name + ' – ' : '') + label(mc.month).split(' ')[0] + ' maintenance invoice – ' + i.address;
       return '<li class="check' + (i.status === 'done' ? ' is-done' : '') + '"><label><input type="checkbox" data-task="' + esc(i.task_id) + '"' + (i.status === 'done' ? ' checked' : '') + '>' +
-        '<span><b>' + esc(i.address) + '</b>' +
-        '<small>' + esc(i.frequency) + (i.due_months && i.frequency !== 'Monthly' ? ' · ' + esc(i.due_months) : '') +
+        '<span><b>' + (isInv && i.segment === 'RES' ? esc(i.contact_name || 'Customer') + ' · ' : '') + esc(i.address) + '</b>' +
+        '<small>' + (isInv && i.segment === 'RES' ? 'Residential · ' : '') + esc(i.frequency) + (i.due_months && i.frequency !== 'Monthly' ? ' · ' + esc(i.due_months) : '') +
           (isInv && i.amount !== '' ? '<br><span class="mono">' + moneyFmt(i.amount) + ' + ' + esc(TAX()) + ' = ' + moneyFmt(Number(i.amount) * (1 + hst / 100)) + '</span>' : '') +
           (i.status === 'done' ? '<br>✓ ' + esc(i.done_by === 'Maintenance Record' ? 'visit in the maintenance record' : who(i.done_by) + ' ' + dShort(i.done_at)) + te('Tasks', i.task_id, 'done_at', i.done_at) : '') + '</small></span></label>' +
         '<span class="check-links">' + (i.site_id ? '<a href="#/sites/' + encodeURIComponent(i.site_id) + '">History</a>' : '') +
@@ -1245,7 +1245,47 @@
       (o.supplier ? '<span class="chip">' + esc(o.supplier) + '</span>' : '') + (o.quote_amount !== '' && o.quote_amount !== undefined ? '<span class="mono">' + moneyFmt(o.quote_amount) + '</span>' : '') + '</div>' +
       '<div class="card-title">' + esc(o.title) + '</div><div class="card-meta"><span>' + esc(o.site_name || '') + '</span>' +
       (o.ready_date && o.stage !== 'Received' ? '<span class="chip flag">' + esc(o.delivery_method || 'Ready') + ' ' + esc(dShort(o.ready_date)) + '</span>' : '') +
+      (o.approval === 'pending' ? '<span class="chip flag">Waiting for ' + esc(roleLabel('manager')) + '</span>' : o.approval === 'returned' ? '<span class="chip flag">Sent back</span>' : '') +
       '<span>' + esc(o.stage) + ' · ' + daysSince(o.stage_at) + 'd</span></div></a>';
+  }
+  // ── order approval: the manager OKs an order before it is confirmed with the supplier ──
+  const approvalGate = (stages) => { const g = (W().stages || {}).orderApproval; return g ? stages.indexOf(g) : -1; };
+  function needsApproval(o, stages, s) {
+    const g = approvalGate(stages);
+    if (g < 1 || s === 'Cancelled' || o.approval === 'approved' || can('order.approve')) return false;
+    return stages.indexOf(o.stage) < g && stages.indexOf(s) >= g;
+  }
+  function approvalHtml(o, stages) {
+    const g = approvalGate(stages);
+    if (g < 1 || stages.indexOf(o.stage) >= g || o.stage === 'Cancelled') {
+      return o.approval === 'approved' && o.approval_by ? '<p class="muted">✓ Approved by ' + esc(who(o.approval_by)) + ' ' + esc(dShort(o.approval_at)) + te('Orders', o.order_id, 'approval_at', o.approval_at) + '</p>' : '';
+    }
+    const mgr = esc(roleLabel('manager'));
+    if (o.approval === 'approved') return '<div class="appr ok"><b>✓ Approved</b> by ' + esc(who(o.approval_by)) + ' ' + esc(dShort(o.approval_at)) + (o.approval_note ? ' — ' + esc(o.approval_note) : '') + '. You can confirm it with the supplier.</div>';
+    if (o.approval === 'pending') {
+      return '<div class="appr wait"><b>Waiting for ' + mgr + ' to approve</b> before “' + esc(stages[g]) + '” · asked ' + esc(dShort(o.approval_at)) +
+        (can('order.approve') ? '<div class="stack"><input id="ap-note" type="text" placeholder="Note (needed to send back)" aria-label="Note">' +
+          '<div class="actions"><button class="btn primary" type="button" data-ap="approve">Approve</button><button class="btn" type="button" data-ap="return">Send back</button></div>' +
+          '<p class="muted" id="ap-err" role="alert"></p></div>' : '') + '</div>';
+    }
+    if (o.approval === 'returned') {
+      return '<div class="appr back"><b>Sent back</b> by ' + esc(who(o.approval_by)) + ' ' + esc(dShort(o.approval_at)) + (o.approval_note ? ': ' + esc(o.approval_note) : '') +
+        (can('order.edit') ? '<div class="actions"><button class="btn primary" type="button" data-ap="request">Ask ' + mgr + ' again</button></div><p class="muted" id="ap-err" role="alert"></p>' : '') + '</div>';
+    }
+    return '<p class="muted">' + mgr + ' approves this order once the supplier has quoted (step “' + esc(stages[g - 1]) + '”).' +
+      (can('order.edit') && stages.indexOf(o.stage) === g - 1 ? ' <button class="link-btn" type="button" data-ap="request">Ask now</button>' : '') + '</p>';
+  }
+  function bindApproval(o) {
+    view().querySelectorAll('[data-ap]').forEach((b) => b.addEventListener('click', async () => {
+      const err = $('#ap-err'); if (err) err.textContent = '';
+      const note = $('#ap-note') ? $('#ap-note').value : '';
+      if (b.dataset.ap === 'return' && !note.trim()) { if (err) err.textContent = 'Write what to change first.'; return; }
+      if (!online()) { toast('This needs the internet.'); return; }
+      b.disabled = true;
+      try { await api('orderApproval', { order_id: o.order_id, decision: b.dataset.ap, note: note }); await loadWork();
+            toast(b.dataset.ap === 'approve' ? 'Approved' : b.dataset.ap === 'return' ? 'Sent back' : 'Asked for approval'); renderOrder(o.order_id); }
+      catch (ex) { b.disabled = false; if (err) err.textContent = ex.message; else toast(ex.message); }
+    }));
   }
   function renderOrders() {
     const w = W();
@@ -1309,9 +1349,13 @@
       '<dl class="kv"><dt>Supplier</dt><dd>' + esc(o.supplier || '—') + '</dd><dt>Address</dt><dd>' + siteLink(o.site_id, o.site_name) + '</dd>' +
         (proj ? '<dt>Project</dt><dd><a href="#/projects/' + encodeURIComponent(proj.project_id) + '">' + esc(proj.project_id + ' · ' + proj.title) + '</a></dd>' : '') +
         '<dt>Opened</dt><dd>' + esc(dShort(o.created_at)) + ' by ' + esc(who(o.created_by)) + te('Orders', o.order_id, 'created_at', o.created_at) + '</dd>' + (o.notes ? '<dt>Notes</dt><dd>' + esc(o.notes) + '</dd>' : '') + '</dl>' +
-      flowHtml(stages, o.stage, info) +
+      flowHtml(stages, o.stage, info) + approvalHtml(o, stages) +
       (can('order.edit') && o.stage !== stages[stages.length - 1] && o.stage !== 'Cancelled' ? '<h2>Next step</h2><form class="stack step-form" id="os" novalidate>' +
-        '<div class="row2"><label class="field"><span>Step</span><select id="os-stage">' + stages.concat(['Cancelled']).map((s) => '<option' + (s === next ? ' selected' : '') + '>' + esc(s) + '</option>').join('') + '</select></label>' +
+        '<div class="row2"><label class="field"><span>Step</span><select id="os-stage">' + stages.concat(['Cancelled']).map((s) => {
+          const locked = needsApproval(o, stages, s);
+          const pick = needsApproval(o, stages, next) ? o.stage : next;   // while waiting for approval, stay on the current step
+          return '<option value="' + esc(s) + '"' + (s === pick ? ' selected' : '') + (locked ? ' disabled' : '') + '>' + esc(s) + (locked ? ' (needs ' + esc(roleLabel('manager')) + '’s OK)' : '') + '</option>';
+        }).join('') + '</select></label>' +
         '<label class="field" data-for="quote"><span>Supplier price (total)</span><input id="os-amt" type="text" inputmode="decimal" placeholder="$"></label></div>' +
         '<div class="row2"><label class="field" data-for="quote"><span>Quote #</span><input id="os-ref" type="text"></label>' +
         '<label class="field" data-for="ready"><span>Pickup / delivery date</span><input id="os-date" type="date"></label>' +
@@ -1336,6 +1380,7 @@
       }).join('') + '</ol>' +
       (mails.length ? '<h2>Emails · ' + mails.length + '</h2><div class="list">' + mails.map(mailRow).join('') + '</div>' : '');
     bindMailCards(view());
+    bindApproval(o);
     const form = $('#os');
     if (form) {
       const sync = () => { const s = $('#os-stage').value; form.querySelectorAll('[data-for]').forEach((el) => { el.hidden = !((el.dataset.for === 'quote' && s === stages[1]) || (el.dataset.for === 'ready' && s === stages[3])); }); };

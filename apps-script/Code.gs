@@ -65,6 +65,12 @@ const SEED = {
       ['ORDER_STAGES', 'Asked supplier|Supplier quoted|Confirmed with supplier|Pickup / delivery set|Received', 'Steps of a material order, in order, separated by |'],
       ['ORDER_CHASE_DAYS', '3', 'Remind when an order has waited this many days for a supplier quote or for our confirmation'],
       ['ORDER_REMINDER_ROLES', 'office', 'Who gets order reminders'],
+      ['ORDER_APPROVAL_BEFORE', 'Confirmed with supplier', 'An order needs the manager\'s OK before it moves to this step (a step name from ORDER_STAGES). Blank = no approval'],
+      ['ORDER_APPROVAL_ROLES', 'manager', 'Who approves orders (role ids, comma separated). They also need the order.approve permission'],
+      ['CONTRACT_RENEW_DAYS', '60', 'Remind this many days before a maintenance contract ends (contract_expiry in Sites)'],
+      ['CONTRACT_RENEW_ROLES', 'office', 'Who gets the contract renewal reminders'],
+      ['BACKUP_MONTHLY', 'TRUE', 'TRUE = the first weekly backup of each month is also copied to Backups/Monthly and kept for good'],
+      ['BACKUP_MONTHLY_FOLDER_ID', '', 'Drive: Backups / Monthly. Blank = made next to the weekly folder on the first monthly backup'],
       ['PROJECT_REMINDER_ROLES', 'office', 'Who gets project follow-up reminders (e.g. quote sent 7 days ago)'],
       ['MAIL_LOOKBACK_DAYS', '3', 'The mailbox collector looks at mail from the last N days each run (already-saved mail is skipped)'],
       ['MAIL_KEEP_DAYS_IN_OA', '120', 'The OA page shows mail records from the last N days (older ones stay in the Mail tab)'],
@@ -108,6 +114,7 @@ const SEED = {
       ['order.approve', 'Approve or send back a material order', true, true, false, false, false, false],
       ['order.view', 'See material orders, supplier quotes and part prices', true, true, false, true, false, false],
       ['order.edit', 'Open orders, move them through the steps, record part prices and suppliers', true, true, false, true, false, false],
+      ['order.approve', 'Approve an order (or send it back) before it is confirmed with the supplier', true, true, false, false, false, false],
       ['project.view', 'See installation / repair projects and their steps', true, true, true, true, false, true],
       ['project.edit', 'Move projects through their steps and edit them', true, true, false, true, false, true],
       ['mail.view', 'See mail records collected from connected mailboxes (each mailbox owner agrees to theirs)', true, false, false, true, false, true],
@@ -232,9 +239,11 @@ const SEED = {
   },
   'Orders': {
     headers: ['order_id', 'created_at', 'created_by', 'title', 'supplier', 'site_id', 'site_name', 'addr_key', 'project_id', 'stage',
-              'stage_at', 'quote_amount', 'quote_ref', 'ready_date', 'delivery_method', 'notes', 'mail_thread_ids', 'updated_at'],
-    widths: [130, 150, 200, 280, 180, 80, 240, 100, 120, 180, 150, 110, 120, 110, 120, 300, 200, 150],
-    note: 'Material orders. stage follows Settings ORDER_STAGES. Every step is also written to Order Events with who/when.', rows: [],
+              'stage_at', 'quote_amount', 'quote_ref', 'ready_date', 'delivery_method', 'notes', 'mail_thread_ids', 'updated_at',
+              'approval', 'approval_at', 'approval_by', 'approval_note'],
+    widths: [130, 150, 200, 280, 180, 80, 240, 100, 120, 180, 150, 110, 120, 110, 120, 300, 200, 150, 90, 150, 200, 300],
+    note: 'Material orders. stage follows Settings ORDER_STAGES. Every step is also written to Order Events with who/when. ' +
+          'approval: pending / approved / returned (Settings ORDER_APPROVAL_BEFORE).', rows: [],
   },
   'Order Events': {
     headers: ['order_id', 'at', 'stage', 'by', 'note', 'amount', 'date_value', 'mail_id', 'event_id'],
@@ -774,11 +783,30 @@ function weeklyBackup() {
       }
     }
     log.appendRow([now, copy.getName(), copy.getId(), trashed, 'OK']);
+    try { monthlyBackup_(ss, folder, now); } catch (err) { log.appendRow([now, '', '', 0, 'MONTHLY FAILED: ' + err.message]); }
   } catch (err) {
     log.appendRow([now, '', '', 0, 'FAILED: ' + err.message]);
     MailApp.sendEmail(s.ADMIN_EMAIL, oaName_() + ' backup FAILED', 'The weekly backup failed:\n\n' + err.stack);
     throw err;
   }
+}
+
+/** The first backup of each month is also kept in Backups/Monthly for good (the weekly ones are cleared after BACKUP_RETENTION_DAYS). */
+function monthlyBackup_(ss, weeklyFolder, now) {
+  const s = getSettings_();
+  if (String(s.BACKUP_MONTHLY || 'TRUE').toUpperCase() === 'FALSE') return null;
+  let folder;
+  if (String(s.BACKUP_MONTHLY_FOLDER_ID || '').trim()) folder = DriveApp.getFolderById(s.BACKUP_MONTHLY_FOLDER_ID);
+  else {
+    const parents = weeklyFolder.getParents();
+    folder = ensureFolder_(parents.hasNext() ? parents.next() : weeklyFolder, 'Monthly');
+    writeSettings_({ BACKUP_MONTHLY_FOLDER_ID: folder.getId() });
+  }
+  const name = backupPrefix_() + 'monthly ' + Utilities.formatDate(now, tz_(), 'yyyy-MM');
+  if (folder.getFilesByName(name).hasNext()) return null;
+  const copy = DriveApp.getFileById(ss.getId()).makeCopy(name, folder);
+  ss.getSheetByName('Backup Log').appendRow([now, copy.getName(), copy.getId(), 0, 'OK (monthly, kept)']);
+  return copy;
 }
 
 // ───────────────────────────── Audit log ─────────────────────────────
@@ -1135,6 +1163,7 @@ const ACTIONS = {
   },
   saveOrder: { permission: 'order.edit', run: function (user, p) { return saveOrder_(user, p); } },
   orderStep: { permission: 'order.edit', run: function (user, p) { return orderStep_(user, p); } },
+  orderApproval: { permission: '', run: function (user, p) { return orderApproval_(user, p); } },
   savePrices: { permission: 'order.edit', run: function (user, p) { return savePrices_(user, p); } },
   saveSupplier: { permission: 'order.edit', run: function (user, p) { return saveSupplier_(user, p); } },
   saveProject: {
@@ -2005,6 +2034,7 @@ function refreshNotifications() {
   try {
     try { processMailQueueCore_(200); } catch (err) { Logger.log('Mail queue: ' + err.message); }
     try { ensureMonthTasks_(); ensureOrderTasks_(); ensureProjectTasks_(); ensureMailTasks_(); } catch (err) { Logger.log('Reminders: ' + err.message); }
+    try { ensureContractTasks_(); } catch (err) { Logger.log('Contracts: ' + err.message); }
     try { syncProposals_(); ensureProposalTasks_(); } catch (err) { Logger.log('Proposals: ' + err.message); }
     let now = new Date();
     const last = PropertiesService.getScriptProperties().getProperty('NOTIFY_BATCH');
@@ -2305,6 +2335,10 @@ function ensureMonthTasks_(when) {
                    title: monthName + ' residential maintenance due · ' + r.address + ' (' + r.frequency + ')', link: '#/month' });
       tasks.push({ key: 'MEML:' + ym + ':' + id, type: 'Residential email', month: ym, site_id: r.site_id, assign_roles: rr,
                    title: 'Email ' + (r.contact_name || 'the customer') + ' to book ' + monthName + ' maintenance · ' + r.address, link: '#/month' });
+      tasks.push({ key: 'MINV:' + ym + ':' + id, type: 'Maintenance invoice', month: ym, site_id: r.site_id, assign_roles: rr, amount: value,
+                   title: 'Send ' + monthName + ' residential maintenance invoice · ' + (r.contact_name ? r.contact_name + ' · ' : '') + r.address +
+                          (value !== '' ? ' · ' + moneyText_(value) + ' + ' + taxName_() + ' ' + hst + '% = ' + moneyText_(value * (1 + hst / 100)) : ''),
+                   link: '#/month' });
       return;
     }
     tasks.push({ key: 'MNT:' + ym + ':' + id, type: 'Maintenance', month: ym, site_id: r.site_id, assign_roles: roles,
@@ -2384,6 +2418,18 @@ function orderStep_(user, p) {
     if (stage && stages.indexOf(stage) < 0) throw new Error('Unknown stage: ' + stage);
     const fields = { updated_at: new Date() };
     if (stage && stage !== o.stage) { fields.stage = stage; fields.stage_at = new Date(); }
+    // Approval gate: the manager OKs the order before it is confirmed with the supplier.
+    const gate = orderApprovalGate_();
+    const cur = stages.indexOf(o.stage), to = stage ? stages.indexOf(stage) : -1;
+    if (gate > 0 && fields.stage && stage !== 'Cancelled' && cur < gate && to >= gate && String(o.approval) !== 'approved') {
+      if (!user.isAdmin && !can_(user, 'order.approve')) {
+        throw new Error(roleNames_(String(getSettings_().ORDER_APPROVAL_ROLES || 'manager').split(',')[0].trim(), 'The manager') +
+                        ' needs to approve this order before it is "' + stages[gate] + '".' + (String(o.approval) === 'returned' ? ' It was sent back: ' + (o.approval_note || 'see the timeline') + '.' : ''));
+      }
+      Object.assign(fields, { approval: 'approved', approval_at: new Date(), approval_by: user.email, approval_note: 'Approved by moving it on' });
+    }
+    // Reaching the step before the gate asks for approval (again, if the price changed after a send-back).
+    if (gate > 0 && fields.stage && to === gate - 1 && String(o.approval) !== 'approved') Object.assign(fields, { approval: 'pending', approval_at: new Date(), approval_by: '', approval_note: '' });
     if (p.quote_amount !== undefined && String(p.quote_amount).trim() !== '') fields.quote_amount = money_(p.quote_amount);
     if (p.quote_ref) fields.quote_ref = clean_(p.quote_ref, 100);
     if (p.ready_date) fields.ready_date = clean_(p.ready_date, 20);
@@ -2396,6 +2442,7 @@ function orderStep_(user, p) {
     if (p.mail_id) linkMailRow_(p.mail_id, 'order', o.order_id);
     // Reminders for the stage it left are no longer needed.
     if (fields.stage) closeTasks_(function (t) { return /^ORD/.test(String(t.key)) && String(t.key).split(':')[1] === o.order_id; }, user.email, 'Order moved to ' + fields.stage);
+    if (fields.approval === 'pending') ensureTasks_([orderApprovalTask_(Object.assign({}, o, fields))]);
     audit_(user.email, 'order.step', o.order_id, (stage || 'note') + (p.note ? ' · ' + p.note : ''));
     return { order: Object.assign(o, fields), event: ev };
   });
@@ -2440,6 +2487,48 @@ function saveSupplier_(user, p) {
   });
 }
 
+/** Index of the step that needs approval first (ORDER_APPROVAL_BEFORE), or -1 when approval is off. */
+function orderApprovalGate_() {
+  const want = String(getSettings_().ORDER_APPROVAL_BEFORE || '').trim();
+  return want ? orderStages_().indexOf(want) : -1;
+}
+function who_(email) {
+  const u = readTable_('Users').filter(function (x) { return norm_(x.email) === norm_(email); })[0];
+  return u && u.display_name ? String(u.display_name) : String(email || '').split('@')[0] || 'someone';
+}
+function orderApprovalTask_(o) {
+  const at = o.approval_at instanceof Date ? o.approval_at : new Date(o.approval_at || Date.now());
+  // One task per request: asking again after a send-back makes a new one.
+  return { key: 'ORDAPPR:' + o.order_id + ':' + at.toISOString(), type: 'Order approval',
+           assign_roles: String(getSettings_().ORDER_APPROVAL_ROLES || 'manager'), ref_id: o.order_id, link: '#/orders/' + o.order_id,
+           title: 'Approve order: ' + o.title + (o.supplier ? ' · ' + o.supplier : '') + (money_(o.quote_amount) !== '' ? ' · ' + moneyText_(o.quote_amount) : '') +
+                  (o.site_name ? ' · ' + o.site_name : '') };
+}
+/** decision: approve / return (manager), request (office: ask again after a send-back). */
+function orderApproval_(user, p) {
+  return withLock_(function () {
+    const o = readTable_('Orders').filter(function (x) { return x.order_id === p.order_id; })[0];
+    if (!o) throw new Error('Order ' + p.order_id + ' does not exist.');
+    const d = String(p.decision || '');
+    const note = clean_(p.note, 1000);
+    if (d === 'request') {
+      if (!user.isAdmin && !can_(user, 'order.edit')) throw new Error('Your role cannot change orders.');
+    } else if (d === 'approve' || d === 'return') {
+      if (!user.isAdmin && !can_(user, 'order.approve')) throw new Error('Only ' + roleNames_('manager', 'the manager') + ' can approve orders.');
+      if (d === 'return' && !note) throw new Error('Say what to change, so the office knows.');
+    } else throw new Error('Unknown decision: ' + d);
+    const fields = { approval: d === 'approve' ? 'approved' : d === 'return' ? 'returned' : 'pending', approval_at: new Date(),
+                     approval_by: d === 'request' ? '' : user.email, approval_note: d === 'request' ? '' : note, updated_at: new Date() };
+    updateRecord_('Orders', 'order_id', o.order_id, fields);
+    appendRecord_('Order Events', { order_id: o.order_id, at: new Date(), stage: '', by: user.email,
+                                    note: (d === 'approve' ? 'Approved' : d === 'return' ? 'Sent back' : 'Asked for approval') + (note ? ': ' + note : '') });
+    closeTasks_(function (t) { return /^ORD(APPR|RET):/.test(String(t.key)) && String(t.key).split(':')[1] === o.order_id; }, user.email, fields.approval);
+    if (d === 'request') ensureTasks_([orderApprovalTask_(Object.assign({}, o, fields))]);
+    audit_(user.email, 'order.' + fields.approval, o.order_id, note);
+    return { order: Object.assign(o, fields) };
+  });
+}
+
 /** Daily: remind about orders that are waiting on someone. */
 function ensureOrderTasks_() {
   const s = getSettings_();
@@ -2458,6 +2547,13 @@ function ensureOrderTasks_() {
     if (o.stage === stages[0] && days >= chase) {
       tasks.push({ key: 'ORDCHASE:' + o.order_id + ':' + day_(since), type: 'Order', assign_roles: roles, ref_id: o.order_id, link: '#/orders/' + o.order_id,
                    title: 'No quote yet from ' + (o.supplier || 'supplier') + ' (' + days + ' days): ' + o.title + where });
+    }
+    const gate = orderApprovalGate_();
+    if (gate > 0 && String(o.approval) === 'pending' && stages.indexOf(o.stage) < gate) { tasks.push(orderApprovalTask_(o)); return; }
+    if (gate > 0 && String(o.approval) === 'returned' && stages.indexOf(o.stage) < gate) {
+      tasks.push({ key: 'ORDRET:' + o.order_id + ':' + new Date(o.approval_at).toISOString(), type: 'Order', assign_roles: roles, ref_id: o.order_id, link: '#/orders/' + o.order_id,
+                   title: 'Order sent back by ' + who_(o.approval_by) + ': ' + o.title + where + (o.approval_note ? ' — ' + o.approval_note : '') });
+      return;
     }
     if (o.stage === stages[1] && days >= chase) {
       tasks.push({ key: 'ORDCONF:' + o.order_id + ':' + day_(since), type: 'Order', assign_roles: roles, ref_id: o.order_id, link: '#/orders/' + o.order_id,
@@ -2739,7 +2835,8 @@ function updateRecordIf_(name, col, id, fields) { try { return updateRecord_(nam
 
 /** One payload for the Orders / Prices / Projects / Mail pages (cached on the phone for offline viewing). */
 function workData_(user) {
-  const out = { stages: { order: orderStages_() }, permissions: user.permissions, company: companyProfile_() };
+  const gate = orderApprovalGate_();
+  const out = { stages: { order: orderStages_(), orderApproval: gate > 0 ? orderStages_()[gate] : '' }, permissions: user.permissions, company: companyProfile_() };
   const iso = function (r) { const o = {}; Object.keys(r).forEach(function (k) { o[k] = r[k] instanceof Date ? r[k].toISOString() : r[k]; }); return o; };
   if (can_(user, 'order.view')) {
     out.orders = readTable_('Orders').map(iso);
@@ -2855,7 +2952,7 @@ function invoicesFor_(user) {
 const TIME_FIELDS = {
   'Service Reports': { id: 'report_id', fields: ['server_time'] },
   'Tasks': { id: 'task_id', fields: ['created_at', 'done_at'] },
-  'Orders': { id: 'order_id', fields: ['created_at', 'stage_at', 'ready_date'] },
+  'Orders': { id: 'order_id', fields: ['created_at', 'stage_at', 'ready_date', 'approval_at'] },
   'Order Events': { id: 'event_id', fields: ['at'] },
   'Projects': { id: 'project_id', fields: ['created_at', 'stage_at'] },
   'Project Events': { id: 'event_id', fields: ['at'] },
@@ -3888,4 +3985,45 @@ function addCompanyMailboxes_() {
       sh.appendRow(head.map(function (h) { return rec[h] === undefined ? '' : rec[h]; }));
       have.push(box);
     });
+}
+
+
+// ───────── maintenance contract renewals ─────────
+
+/** "05/2028" → end of May 2028; "02/01/2026" → Feb 1 2026; also 2028-05-31 and dates. Anything else (TBD, typos) → null. */
+function contractEnd_(v) {
+  if (v instanceof Date) return isNaN(v) ? null : v;
+  const t = String(v || '').trim();
+  let m;
+  if ((m = /^(\d{1,2})\s*\/\s*(\d{4})$/.exec(t))) { const mo = Number(m[1]); return mo >= 1 && mo <= 12 ? new Date(Number(m[2]), mo, 0, 12) : null; }
+  if ((m = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec(t))) { const d = new Date(Number(m[3]), Number(m[1]) - 1, Number(m[2]), 12); return isNaN(d) ? null : d; }
+  if ((m = /^(\d{4})-(\d{2})(?:-(\d{2}))?$/.exec(t))) return m[3] ? new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 12) : new Date(Number(m[1]), Number(m[2]), 0, 12);
+  return null;
+}
+
+/** Daily: one reminder per site whose contract ends within CONTRACT_RENEW_DAYS (or ended in the last year and was not renewed). */
+function ensureContractTasks_() {
+  const s = getSettings_();
+  const days = Number(s.CONTRACT_RENEW_DAYS || 60);
+  if (!days) return 0;
+  const roles = String(s.CONTRACT_RENEW_ROLES || 'office');
+  const now = Date.now();
+  const tasks = [], keep = {}, unreadable = [];
+  readTable_('Sites').forEach(function (x) {
+    if (isTrue_(x.archived) || String(x.contract_expiry || '').trim() === '') return;
+    const end = contractEnd_(x.contract_expiry);
+    if (!end) { if (!/^(tbd|n\/?a|-+|,+)$/i.test(String(x.contract_expiry).trim())) unreadable.push(x.site_id + ' "' + x.contract_expiry + '"'); return; }
+    const left = Math.ceil((end.getTime() - now) / 86400000);
+    if (left > days || left < -365) return;
+    const key = 'RENEW:' + x.site_id + ':' + day_(end);
+    keep[key] = true;
+    tasks.push({ key: key, type: 'Contract renewal', assign_roles: roles, site_id: x.site_id, ref_id: x.site_id, link: '#/sites/' + x.site_id,
+                 title: (left >= 0 ? 'Maintenance contract ends in ' + left + ' day' + (left === 1 ? '' : 's') : 'Maintenance contract ended ' + (-left) + ' days ago') +
+                        ' (' + day_(end) + ') · ' + (x.name || x.address) + ' — talk to the customer about renewing' });
+  });
+  const made = ensureTasks_(tasks).length;
+  // A new expiry date in the record (renewed) closes the old reminder.
+  closeTasks_(function (t) { return /^RENEW:/.test(String(t.key)) && !keep[t.key]; }, 'Maintenance Record', 'Contract end date changed or no longer due');
+  if (unreadable.length) Logger.log('Contract end dates the OA cannot read (fix them in the Maintenance Record): ' + unreadable.join(', '));
+  return made;
 }

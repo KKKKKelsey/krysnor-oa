@@ -553,3 +553,9 @@ input[type=date] { width: 100%; padding: 9px 11px; border: 1px solid var(--line)
 .add-prop, .closed-props { margin-top: 10px; }
 .add-prop summary, .closed-props summary { cursor: pointer; font-weight: 600; color: var(--navy); }
 .add-prop form { margin-top: 10px; }
+
+/* order approval */
+.appr { border: 1px solid var(--line); border-left-width: 4px; border-radius: 8px; padding: 10px 14px; margin: 4px 0 16px; display: grid; gap: 8px; }
+.appr.wait { border-left-color: var(--warn); }
+.appr.back { border-left-color: var(--crit); }
+.appr.ok { border-left-color: var(--ok); }
